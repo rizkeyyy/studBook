@@ -14,6 +14,7 @@ dependencies = [
   "lxml>=5,<7",
   "psycopg[binary]>=3.1,<4",
   "python-dotenv>=1.0,<2",
+  "reportlab>=4.2,<5",
   "tenacity>=8.2,<10",
 ]
 

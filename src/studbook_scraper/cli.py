@@ -18,6 +18,7 @@ from studbook_scraper.client import StudbookClient
 from studbook_scraper.config import Settings
 from studbook_scraper.crawler import crawl_sample, crawl_to_database
 from studbook_scraper.db_storage import StagingDatabaseWriter
+from studbook_scraper.reporting import build_scraped_source_report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,6 +81,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         help="Number of head and tail rows to display (default: 5).",
+    )
+
+    sync_parser = subparsers.add_parser(
+        "sync-scraped-source",
+        help="Link only records produced by the real Stud Book scrape.",
+    )
+    sync_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the internal scrape-only links. Required for writes.",
+    )
+
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Create a PDF from real scrape-only staging metrics.",
+    )
+    report_parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("output/pdf/studbook_scraped_data_report.pdf"),
+        help="Destination PDF path.",
     )
     return parser
 
@@ -162,4 +184,21 @@ def main() -> int:
         print(f"\n=== TAIL ({len(summary['tail'])}) ===")
         for row in summary["tail"]:
             print(row)
+    elif args.command == "sync-scraped-source":
+        if not args.apply:
+            raise SystemExit("No changes made. Re-run with --apply to create scrape-only links.")
+        settings = Settings.from_env()
+        with StagingDatabaseWriter(settings) as db_writer:
+            result = db_writer.sync_scraped_source_links()
+        print(
+            "Scrape-only links updated: "
+            f"pedigree_links={result['pedigree_links']}, "
+            f"local_owners={result['local_owners']}, owner_links={result['owner_links']}"
+        )
+    elif args.command == "report":
+        settings = Settings.from_env()
+        with StagingDatabaseWriter(settings) as db_writer:
+            summary = db_writer.scraped_source_summary()
+        build_scraped_source_report(summary, args.output)
+        print(f"PDF report created: {args.output}")
     return 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from datetime import date
+from typing import Any
 
 import psycopg
 from psycopg import sql
@@ -12,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from studbook_scraper.config import Settings
 from studbook_scraper.models import HorseRecord, ParentRelationship
+from studbook_scraper.reconciliation import normalize_owner_name
 
 SOURCE_NAME = "studbook_or_id"
 
@@ -325,3 +327,145 @@ class StagingDatabaseWriter:
                 )
         self._conn.commit()
         return scraped_horse_id
+
+    def sync_scraped_source_links(self) -> dict[str, int]:
+        """Create links using only actual Stud Book scrape records.
+
+        The existing staging database's dummy `horses` and owner data are never
+        queried or updated here.
+        """
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE scraped_horse_relationships_staging
+                SET parent_scraped_horse_id = NULL,
+                    parent_in_sample = FALSE,
+                    updated_at = NOW()
+                """
+            )
+            cursor.execute(
+                """
+                UPDATE scraped_horse_relationships_staging AS relation
+                SET parent_scraped_horse_id = parent.id,
+                    parent_in_sample = TRUE,
+                    updated_at = NOW()
+                FROM scraped_horses_staging AS child,
+                     scraped_horses_staging AS parent
+                WHERE relation.scraped_horse_id = child.id
+                  AND parent.source_name = child.source_name
+                  AND parent.source_horse_id = relation.parent_source_id
+                  AND relation.parent_source_id IS NOT NULL
+                """
+            )
+            pedigree_links = cursor.rowcount
+
+            cursor.execute(
+                """
+                SELECT id, owner_name_raw, source_url
+                FROM scraped_horses_staging
+                WHERE NULLIF(BTRIM(owner_name_raw), '') IS NOT NULL
+                """
+            )
+            source_horses = cursor.fetchall()
+
+            owner_display_names: dict[str, str] = {}
+            source_owner_links: list[tuple[int, str, str, str]] = []
+            for horse_id, owner_name_raw, source_url in source_horses:
+                raw_name = str(owner_name_raw).strip()
+                normalized_name = normalize_owner_name(raw_name)
+                if not normalized_name:
+                    continue
+                owner_display_names.setdefault(normalized_name, raw_name)
+                source_owner_links.append(
+                    (int(horse_id), normalized_name, raw_name, str(source_url))
+                )
+
+            cursor.executemany(
+                """
+                INSERT INTO scraped_source_owners (
+                    source_name, normalized_name, display_name, updated_at
+                ) VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (source_name, normalized_name)
+                DO UPDATE SET updated_at = NOW()
+                """,
+                [
+                    (SOURCE_NAME, normalized_name, display_name)
+                    for normalized_name, display_name in owner_display_names.items()
+                ],
+            )
+            cursor.execute(
+                """
+                SELECT id, normalized_name
+                FROM scraped_source_owners
+                WHERE source_name = %s
+                """,
+                (SOURCE_NAME,),
+            )
+            owner_ids = {str(name): int(owner_id) for owner_id, name in cursor.fetchall()}
+
+            cursor.executemany(
+                """
+                INSERT INTO scraped_source_horse_owner_links (
+                    scraped_horse_id, scraped_owner_id, owner_name_raw, source_url, updated_at
+                ) VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (scraped_horse_id)
+                DO UPDATE SET
+                    scraped_owner_id = EXCLUDED.scraped_owner_id,
+                    owner_name_raw = EXCLUDED.owner_name_raw,
+                    source_url = EXCLUDED.source_url,
+                    updated_at = NOW()
+                """,
+                [
+                    (horse_id, owner_ids[normalized_name], raw_name, source_url)
+                    for horse_id, normalized_name, raw_name, source_url in source_owner_links
+                ],
+            )
+        self._conn.commit()
+        return {
+            "pedigree_links": pedigree_links,
+            "local_owners": len(owner_display_names),
+            "owner_links": len(source_owner_links),
+        }
+
+    def scraped_source_summary(self) -> dict[str, Any]:
+        """Return report metrics from real scrape tables only."""
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE NULLIF(BTRIM(owner_name_raw), '') IS NOT NULL),
+                    COUNT(*) FILTER (WHERE NULLIF(BTRIM(owner_name_raw), '') IS NULL)
+                FROM scraped_horses_staging
+                """
+            )
+            horses_total, owners_reported, owners_missing = cursor.fetchone()
+            cursor.execute(
+                """
+                SELECT relationship_type, COUNT(*),
+                       COUNT(*) FILTER (WHERE parent_scraped_horse_id IS NOT NULL)
+                FROM scraped_horse_relationships_staging
+                GROUP BY relationship_type
+                """
+            )
+            relationship_counts = {row[0]: (int(row[1]), int(row[2])) for row in cursor.fetchall()}
+            cursor.execute("SELECT COUNT(*) FROM scraped_source_owners")
+            local_owners = int((cursor.fetchone() or (0,))[0])
+
+        sire_total, sire_linked = relationship_counts.get("sire", (0, 0))
+        dam_total, dam_linked = relationship_counts.get("dam", (0, 0))
+        relationships_total = sire_total + dam_total
+        relationships_linked = sire_linked + dam_linked
+        return {
+            "horses_total": int(horses_total),
+            "owners_reported": int(owners_reported),
+            "owners_missing": int(owners_missing),
+            "local_owners": local_owners,
+            "sire_total": sire_total,
+            "sire_linked": sire_linked,
+            "dam_total": dam_total,
+            "dam_linked": dam_linked,
+            "relationships_total": relationships_total,
+            "relationships_linked": relationships_linked,
+            "relationships_unresolved": relationships_total - relationships_linked,
+        }

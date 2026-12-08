@@ -111,6 +111,57 @@ CREATE TABLE IF NOT EXISTS scraped_horse_relationships_staging (
 CREATE INDEX IF NOT EXISTS idx_scraped_relationships_parent_source
     ON scraped_horse_relationships_staging (parent_source_id);
 
+-- This column links only to another real scraped record. It never uses the
+-- existing dummy horses table in the staging database.
+ALTER TABLE scraped_horse_relationships_staging
+    ADD COLUMN IF NOT EXISTS parent_scraped_horse_id BIGINT NULL
+        REFERENCES scraped_horses_staging(id)
+        ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_scraped_relationships_parent_scraped
+    ON scraped_horse_relationships_staging (parent_scraped_horse_id);
+
+
+-- Owner entities are generated exclusively from owner_name_raw in the real
+-- Stud Book scrape; no existing/dummy owner data is consulted.
+CREATE TABLE IF NOT EXISTS scraped_source_owners (
+    id BIGSERIAL PRIMARY KEY,
+
+    source_name VARCHAR(64) NOT NULL DEFAULT 'studbook_or_id',
+    normalized_name VARCHAR(255) NOT NULL,
+    display_name VARCHAR(255) NOT NULL,
+
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT scraped_source_owners_unique
+        UNIQUE (source_name, normalized_name)
+);
+
+CREATE TABLE IF NOT EXISTS scraped_source_horse_owner_links (
+    id BIGSERIAL PRIMARY KEY,
+
+    scraped_horse_id BIGINT NOT NULL
+        REFERENCES scraped_horses_staging(id)
+        ON DELETE CASCADE,
+
+    scraped_owner_id BIGINT NOT NULL
+        REFERENCES scraped_source_owners(id)
+        ON DELETE RESTRICT,
+
+    owner_name_raw VARCHAR(255) NOT NULL,
+    source_url TEXT NOT NULL,
+
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT scraped_source_horse_owner_unique
+        UNIQUE (scraped_horse_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scraped_source_horse_owner_owner
+    ON scraped_source_horse_owner_links (scraped_owner_id);
+
 
 CREATE TABLE IF NOT EXISTS horse_merge_audits (
     id BIGSERIAL PRIMARY KEY,
@@ -201,6 +252,8 @@ def main() -> None:
                       AND table_name IN (
                           'scraped_horses_staging',
                           'scraped_horse_relationships_staging',
+                          'scraped_source_owners',
+                          'scraped_source_horse_owner_links',
                           'horse_merge_audits'
                       )
                     ORDER BY table_name;

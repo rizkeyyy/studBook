@@ -11,6 +11,7 @@ from studbook_scraper.config import Settings
 from studbook_scraper.crawler import crawl_to_database
 from studbook_scraper.db_storage import parse_indonesian_date
 from studbook_scraper.models import HorseRecord, ParentRelationship
+from studbook_scraper.reconciliation import normalize_owner_name
 
 VALID_HTML = """
 <div class="meta-group-identity">
@@ -74,6 +75,11 @@ def test_parse_indonesian_date() -> None:
     assert parse_indonesian_date("2010") is None
     assert parse_indonesian_date("") is None
     assert parse_indonesian_date(None) is None
+
+
+def test_normalize_owner_name_is_conservative() -> None:
+    assert normalize_owner_name(" PT. Kuda-Maju ") == "pt kuda maju"
+    assert normalize_owner_name("PT Kuda Maju") == "pt kuda maju"
 
 
 def test_client_circuit_breaker_stops_after_consecutive_blocks(tmp_path: Path) -> None:
